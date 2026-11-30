@@ -48,6 +48,8 @@ ecommerce-scraper-pipeline/
 │       └── books_spider.py      # catalogue + detail page spider
 ├── sentiment.py                 # offline lexicon sentiment classifier (negation + intensifiers, stdlib only)
 ├── test_sentiment.py          # tests for sentiment.py
+├── review_summary.py            # per-product review summary: LLM summary + pros/cons, offline extractive fallback (stdlib only)
+├── test_review_summary.py     # tests for review_summary.py
 ├── dataset_summary.py           # regenerate output/dataset_summary.md from books.csv (overview, rating distribution, price histogram, top-5, quality checks)
 ├── test_dataset_summary.py    # tests for dataset_summary.py
 ├── llm_extract.py               # LLM structured extraction: page text -> unified product JSON (offline parser fallback, no key needed)
@@ -116,6 +118,42 @@ of reviews, and it shows exactly what that limitation predicts:
 little sentiment. The classifier itself is built for real review text
 (see `sample_data/sample_reviews.csv`); point it at a dataset that
 actually has a review column and the same command works unchanged.
+
+## Per-product review summaries
+
+`review_summary.py` groups review rows by product and writes one
+summary per product — a short paragraph, a pros list and a cons list,
+plus review count, average rating and the sentiment breakdown from
+`sentiment.py`. It complements that module rather than duplicating
+it: `sentiment.py` classifies one text at a time; this one aggregates
+a product's reviews into something readable. With no key it runs an
+**extractive fallback**: each sentence is scored by its lexicon
+sentiment plus a bonus for theme words (words recurring across the
+product's reviews), and the highest-scoring positive / negative
+sentences become pros / cons. With `OPENAI_API_KEY` set, `--llm`
+asks an OpenAI-compatible model for the same JSON shape and validates
+the reply — a bad or missing field keeps the offline value, and a
+model failure degrades to the fallback instead of losing the summary:
+
+```bash
+python review_summary.py --input reviews.csv --group-column title
+# [{"product": "...", "review_count": 8, "avg_rating": 3.25,
+#   "sentiment": {"positive": 4, "negative": 3, "neutral": 1, "total": 8},
+#   "summary": "8 reviews, average rating 3.2/5. Overall mixed: ...",
+#   "pros": [...], "cons": [...], "source": "fallback"}]
+
+python review_summary.py --input reviews.csv --group-column title \
+    --llm --max-pros 5 --output summaries.json
+
+# tests (no key needed; the LLM path uses a fake client)
+python -m pytest test_review_summary.py -q
+```
+
+On the 8 bundled sample reviews (grouped under one product) the
+fallback gives: 8 reviews, average rating 3.2/5, overall mixed
+(4 positive, 3 negative, 1 neutral), top pro "Never boring, really
+clever and engaging throughout.", top con "Not good at all, boring
+and disappointing."
 
 ## Dataset summary (with price histogram)
 
