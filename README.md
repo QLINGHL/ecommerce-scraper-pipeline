@@ -181,9 +181,8 @@ bin holds 8–11% of the books, so no price point dominates.
 JSON record the pipeline produces. With no key it runs the offline
 parser (same price / rating / availability rules as `pipelines.py`);
 with `OPENAI_API_KEY` set, `--llm` sends the text to an
-OpenAI-compatible model and validates the reply, filling any missing
-or invalid field from the offline parser — a model failure never loses
-the record:
+OpenAI-compatible model and cross-checks the reply against the offline
+parser — a model failure never loses the record:
 
 ```bash
 python llm_extract.py --input page.txt
@@ -193,6 +192,22 @@ python llm_extract.py --input page.txt --llm --output product.json
 # tests (no key needed)
 python -m pytest test_llm_extract.py -q
 ```
+
+`extract_product` returns `(record, meta)`, where `meta` carries a
+per-field `confidence` map over the eight record fields, so downstream
+code can tell which values are confirmed and which need a human look:
+
+- `high` — the model and the offline parser agree on the field;
+- `low` — the model disagrees (the parser value is kept and the field
+  is listed in `meta["uncertain_fields"]`), or the model alone supplied
+  the value where the parser found nothing (unconfirmed);
+- `none` — the model said nothing usable for this field;
+- `parser-only` — no model ran, or the model path failed, so the field
+  comes from the offline parser alone.
+
+The parser is authoritative by design: a model reply can confirm a
+field or fill a gap the parser missed, but it can never overwrite a
+value the parser found.
 
 ## Near-duplicate detection
 

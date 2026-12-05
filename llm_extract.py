@@ -19,9 +19,15 @@ Two paths, in the spirit of the existing pipeline (``pipelines.py``):
 * **With an LLM** (``llm_client`` given, or ``--llm`` with an
   ``OPENAI_API_KEY`` in the environment): the page text is sent to the
   model with a fixed JSON schema prompt, the returned JSON is validated
-  and coerced, and any field the model missed or got wrong is filled in
-  from the offline parser below. A model failure never loses the record
-  -- it just degrades to the offline path.
+  and coerced, then cross-checked against the offline parser. The
+  parser is authoritative: a model value that disagrees with it is
+  dropped (the parser value is kept and the field is flagged
+  uncertain), a model value that agrees confirms the field, and a
+  model value is only taken on its own where the parser found
+  nothing. ``extract_product`` reports this per field in
+  ``meta["confidence"]`` (``"high"`` / ``"low"`` / ``"none"``, or
+  ``"parser-only"`` when no model ran). A model failure never loses
+  the record -- it just degrades to the offline path.
 * **Without a key** (the default): the offline parser runs on its own.
   It reuses the same rules as ``pipelines.py`` (price symbols, rating
   words, ``In stock (N available)``), so results stay consistent with
@@ -310,50 +316,80 @@ def _coerce_stock_count(value):
     return None
 
 
-def _apply_llm_record(record, llm_obj):
-    """Overlay validated LLM fields onto *record* (in place).
+def _field_present(value):
+    """True when the offline parser actually found a value for a field.
 
-    A field is only overwritten when the model value survives coercion
-    and validation; anything missing, mistyped or out of range keeps
-    the offline parser's value, so a sloppy model reply can never make
-    the record worse than the fallback.
+    ``None`` (numeric fields) and ``""`` (string fields) both mean
+    "parser found nothing", so a model value may fill the gap.
+    """
+    return value is not None and value != ""
+
+
+def _coerce_llm_record(llm_obj):
+    """Coerce every field of a raw model reply; unusable values -> None.
+
+    Mirrors the validation in :func:`_apply_llm_record`'s old inline
+    form, but returns the coerced values instead of writing them, so
+    the caller can compare each one against the parser's value first.
     """
     if not isinstance(llm_obj, dict):
         raise ValueError("model output is not a JSON object")
 
-    title = normalize_text(llm_obj.get("title"))
-    if title:
-        record["title"] = title
-
-    price = _coerce_price(llm_obj.get("price"))
-    if price is not None:
-        record["price"] = price
-
-    currency = llm_obj.get("currency")
-    if isinstance(currency, str):
-        currency = normalize_text(currency).upper()
-        if currency in CURRENCIES:
-            record["currency"] = currency
-
-    rating = _coerce_rating(llm_obj.get("rating"))
-    if rating is not None:
-        record["rating"] = rating
-
+    currency = normalize_text(llm_obj.get("currency")).upper()
+    if currency not in CURRENCIES:
+        currency = None
     availability = normalize_text(llm_obj.get("availability"))
-    if availability in ("In stock", "Out of stock"):
-        record["availability"] = availability
+    if availability not in ("In stock", "Out of stock"):
+        availability = None
+    url = normalize_text(llm_obj.get("product_url")).rstrip(".,)")
+    if not url.startswith("http"):
+        url = None
+    return {
+        "title": normalize_text(llm_obj.get("title")) or None,
+        "price": _coerce_price(llm_obj.get("price")),
+        "currency": currency,
+        "rating": _coerce_rating(llm_obj.get("rating")),
+        "availability": availability,
+        "stock_count": _coerce_stock_count(llm_obj.get("stock_count")),
+        "product_url": url,
+        "upc": normalize_text(llm_obj.get("upc")).upper() or None,
+    }
 
-    stock_count = _coerce_stock_count(llm_obj.get("stock_count"))
-    if stock_count is not None:
-        record["stock_count"] = stock_count
 
-    url = normalize_text(llm_obj.get("product_url"))
-    if url.startswith("http"):
-        record["product_url"] = url
+def _apply_llm_record(record, llm_obj):
+    """Cross-check a model reply against the parser record (in place).
 
-    upc = normalize_text(llm_obj.get("upc"))
-    if upc:
-        record["upc"] = upc.upper()
+    The offline parser is authoritative. For each field:
+
+    * model and parser agree -> the value stands, confidence ``"high"``;
+    * model disagrees -> the parser value is kept, confidence ``"low"``,
+      and the field is flagged uncertain;
+    * model says nothing usable -> the parser value is kept,
+      confidence ``"none"``;
+    * parser found nothing and the model has a value -> the model value
+      fills the gap, confidence ``"low"`` (single source, unconfirmed).
+
+    Returns ``(confidence, uncertain_fields)`` where ``confidence``
+    maps every field in :data:`FIELDS` to ``"high"`` / ``"low"`` /
+    ``"none"`` as above.
+    """
+    llm = _coerce_llm_record(llm_obj)
+    confidence = {}
+    uncertain = []
+    for field in FIELDS:
+        parser_value = record[field]
+        llm_value = llm[field]
+        if llm_value is None:
+            confidence[field] = "none"
+        elif not _field_present(parser_value):
+            record[field] = llm_value
+            confidence[field] = "low"
+        elif llm_value == parser_value:
+            confidence[field] = "high"
+        else:
+            confidence[field] = "low"
+            uncertain.append(field)
+    return confidence, uncertain
 
 
 def _call_llm(llm_client, prompt):
@@ -419,19 +455,33 @@ class OpenAICompatibleClient:
 def extract_product(text, llm_client=None):
     """Extract a product record from *text*.
 
-    Returns ``(record, meta)`` where ``meta`` is ``{"source": ...}``:
-    ``"fallback"`` when no model was used or the model path failed
-    (with ``"llm_error"`` explaining why), else ``"llm+fallback"``.
+    Returns ``(record, meta)``. ``meta`` always carries a per-field
+    ``"confidence"`` map over :data:`FIELDS`:
+
+    * ``"high"`` -- the model and the offline parser agree on the field;
+    * ``"low"`` -- the model disagrees (parser value kept, field listed
+      in ``"uncertain_fields"``) or the model alone supplied the value;
+    * ``"none"`` -- the model said nothing usable for this field;
+    * ``"parser-only"`` -- no model ran, or the model path failed, so
+      the field comes from the offline parser alone.
+
+    ``meta["source"]`` is ``"llm+fallback"`` when the model path ran,
+    else ``"fallback"`` (with ``"llm_error"`` explaining why when the
+    model was attempted and failed). A model failure degrades, never
+    loses the record.
     """
     record = parse_fallback(text)
+    parser_only = {field: "parser-only" for field in FIELDS}
     if llm_client is None:
-        return record, {"source": "fallback"}
+        return record, {"source": "fallback", "confidence": parser_only}
     try:
         raw = _call_llm(llm_client, build_prompt(text))
-        _apply_llm_record(record, _extract_json(raw))
+        confidence, uncertain = _apply_llm_record(record, _extract_json(raw))
     except Exception as exc:  # model failure degrades, never loses data
-        return record, {"source": "fallback", "llm_error": str(exc)}
-    return record, {"source": "llm+fallback"}
+        return record, {"source": "fallback", "llm_error": str(exc),
+                        "confidence": parser_only}
+    return record, {"source": "llm+fallback", "confidence": confidence,
+                    "uncertain_fields": uncertain}
 
 
 def main(argv=None):
@@ -461,7 +511,9 @@ def main(argv=None):
     else:
         print(output)
     print(f"# extraction source: {meta['source']}"
-          + (f" (llm_error: {meta['llm_error']})" if "llm_error" in meta else ""),
+          + (f" (llm_error: {meta['llm_error']})" if "llm_error" in meta else "")
+          + (f" (uncertain: {', '.join(meta['uncertain_fields'])})"
+             if meta.get("uncertain_fields") else ""),
           file=sys.stderr)
     return 0
 
