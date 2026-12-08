@@ -50,6 +50,8 @@ ecommerce-scraper-pipeline/
 ├── test_sentiment.py          # tests for sentiment.py
 ├── review_summary.py            # per-product review summary: LLM summary + pros/cons, offline extractive fallback (stdlib only)
 ├── test_review_summary.py     # tests for review_summary.py
+├── theme_clusters.py            # review theme clustering: keyword themes + per-theme counts/sentiment/examples, LLM label refinement (stdlib only)
+├── test_theme_clusters.py     # tests for theme_clusters.py
 ├── dataset_summary.py           # regenerate output/dataset_summary.md from books.csv (overview, rating distribution, price histogram, top-5, quality checks)
 ├── test_dataset_summary.py    # tests for dataset_summary.py
 ├── llm_extract.py               # LLM structured extraction: page text -> unified product JSON (offline parser fallback, no key needed)
@@ -154,6 +156,42 @@ fallback gives: 8 reviews, average rating 3.2/5, overall mixed
 (4 positive, 3 negative, 1 neutral), top pro "Never boring, really
 clever and engaging throughout.", top con "Not good at all, boring
 and disappointing."
+
+## Review theme clustering
+
+`theme_clusters.py` shows *what* reviewers talk about: it assigns
+each review sentence to one or more themes from a curated keyword
+map (`plot`, `writing style`, `characters`, `pacing`, `emotional
+impact`, `humor`, `value for money`, `physical quality`) and reports,
+per theme, how many reviews mention it, how many sentences mention
+it, the sentiment split of those mentions (from `sentiment.py`), and
+the strongest example quotes. A sentence can belong to several
+themes, so per-theme counts overlap -- they are mention counts, not
+a partition. With `OPENAI_API_KEY` set, `--llm` asks an
+OpenAI-compatible model to refine the theme *labels* only -- rename
+a clumsy one, or merge two that mean the same thing. The model never
+invents themes or changes counts: unknown labels are ignored, a
+merge just adds the two clusters' counts together, and a model
+failure keeps the offline labels:
+
+```bash
+python theme_clusters.py --input sample_data/sample_reviews.csv
+# [{"product": "", "review_count": 8, "themes": [
+#   {"theme": "plot", "review_count": 3, "mention_count": 3,
+#    "sentiment": {"positive": 2, "negative": 1, "neutral": 0, "total": 3},
+#    "examples": ["A wonderful, moving story."]}, ...]}]
+
+python theme_clusters.py --input reviews.csv --group-column title \\
+    --llm --max-examples 3 --output themes.json
+
+# tests (no key needed; the LLM path uses a fake client)
+python -m pytest test_theme_clusters.py -q
+```
+
+On the 8 bundled sample reviews the fallback finds 5 themes: plot
+and pacing (3 reviews each, both 2 positive / 1 negative),
+emotional impact (2 reviews, split 1 / 1), humor (1 review,
+positive) and value for money (1 review, negative).
 
 ## Dataset summary (with price histogram)
 
