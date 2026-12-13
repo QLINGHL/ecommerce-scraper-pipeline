@@ -52,6 +52,8 @@ ecommerce-scraper-pipeline/
 ├── test_review_summary.py     # tests for review_summary.py
 ├── theme_clusters.py            # review theme clustering: keyword themes + per-theme counts/sentiment/examples, LLM label refinement (stdlib only)
 ├── test_theme_clusters.py     # tests for theme_clusters.py
+├── theme_discovery.py           # automatic theme discovery: recurring-term co-occurrence clustering, no fixed keyword map, LLM naming (stdlib only)
+├── test_theme_discovery.py      # tests for theme_discovery.py
 ├── dataset_summary.py           # regenerate output/dataset_summary.md from books.csv (overview, rating distribution, price histogram, top-5, quality checks)
 ├── test_dataset_summary.py    # tests for dataset_summary.py
 ├── llm_extract.py               # LLM structured extraction: page text -> unified product JSON (offline parser fallback, no key needed)
@@ -192,6 +194,46 @@ On the 8 bundled sample reviews the fallback finds 5 themes: plot
 and pacing (3 reviews each, both 2 positive / 1 negative),
 emotional impact (2 reviews, split 1 / 1), humor (1 review,
 positive) and value for money (1 review, negative).
+
+## Automatic theme discovery
+
+`theme_clusters.py` needs its themes named in advance;
+`theme_discovery.py` finds them. Content words (stopwords and pure
+sentiment words removed, plurals folded) that recur in at least
+`--min-count` reviews (default 2 -- a topic one reviewer mentioned
+is an anecdote, not a theme) become candidates, terms that keep
+co-occurring in the same sentence are clustered together, and each
+cluster is reported like a `theme_clusters.py` theme: keyword list
+with per-term review counts, review / mention counts, sentiment
+split and strongest example quotes. Offline the label is the top
+terms themselves (`battery / charge`); with `OPENAI_API_KEY` set,
+`--llm` asks an OpenAI-compatible model to name each cluster
+("battery life") or merge two that are one topic -- it never
+invents a theme or changes a count, a merge unions the underlying
+reviews, and a model failure keeps the term labels:
+
+```bash
+python theme_discovery.py --input reviews.csv
+# [{"product": "", "review_count": 7, "themes": [
+#   {"theme": "battery / charge",
+#    "keywords": [{"term": "battery", "review_count": 3}, ...],
+#    "review_count": 3, "mention_count": 3,
+#    "sentiment": {"positive": 0, "negative": 2, "neutral": 1,
+#                  "total": 3},
+#    "examples": ["Battery life is terrible, ..."]}, ...]}]
+
+python theme_discovery.py --input reviews.csv --group-column title \
+    --llm --max-themes 5 --min-count 3 --output themes.json
+
+# tests (no key needed; the LLM path uses a fake client)
+python -m pytest test_theme_discovery.py -q
+```
+
+Honest limit: this is word co-occurrence, not a trained topic
+model -- synonyms that never share a sentence ("battery" /
+"runtime") land in different themes, and the 8 bundled sample
+reviews share no recurring content word, so discovery on them
+correctly returns no themes at the default `--min-count 2`.
 
 ## Dataset summary (with price histogram)
 
