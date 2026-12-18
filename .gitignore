@@ -4,5 +4,6 @@ __pycache__/
 httpcache/
 output/*.csv
 output/*.json
+output/*.db
 *.emails.txt
 .scrapy/

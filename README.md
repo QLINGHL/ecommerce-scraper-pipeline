@@ -60,6 +60,8 @@ ecommerce-scraper-pipeline/
 ├── test_llm_extract.py          # tests for llm_extract.py (fake LLM client, no key needed)
 ├── near_duplicates.py           # near-duplicate detection: word-frequency cosine similarity + union-find grouping (stdlib only)
 ├── test_near_duplicates.py      # tests for near_duplicates.py
+├── csv_to_sqlite.py             # CSV -> SQLite export: conservative type inference, NULL for empty cells (stdlib only)
+├── test_csv_to_sqlite.py        # tests for csv_to_sqlite.py
 ├── extract_emails.py            # standalone email-extraction utility
 ├── sample_data/
 │   ├── sample_page.html         # sample input for extract_emails.py
@@ -323,6 +325,41 @@ threshold almost by definition) and two volumes of the same series
 a higher threshold, or a minimum-word filter, before this is trusted
 to auto-delete rows — the tool flags candidates; a human (or the
 UPC check) makes the call.
+
+## CSV → SQLite export
+
+Flat CSV is fine for eyeballing, awkward for filtering or
+aggregating. `csv_to_sqlite.py` loads a CSV into a SQLite table
+(stdlib only) with conservative type inference: a column is
+`INTEGER` or `REAL` only when every non-empty value parses as one,
+digit strings with a leading zero (`"00123"`) stay `TEXT` so codes
+survive, and empty cells become `NULL`. `--no-infer` stores
+everything as `TEXT` verbatim.
+
+```bash
+# output/books.csv -> output/books.db, table "books", index on upc
+python csv_to_sqlite.py --input output/books.csv --index upc
+
+sqlite3 output/books.db \
+    "SELECT rating, COUNT(*), ROUND(AVG(price), 2) FROM books GROUP BY rating"
+
+# re-running against an existing table fails by default;
+# reload from scratch or append rows instead:
+python csv_to_sqlite.py --input output/books.csv --if-exists replace
+python csv_to_sqlite.py --input output/books.csv --if-exists append
+
+# tests (no key needed)
+python -m pytest test_csv_to_sqlite.py -q
+```
+
+On the real catalogue it infers `price REAL`, `rating` /
+`stock_count INTEGER`, everything else `TEXT`, and the loaded
+table reproduces the dataset summary exactly (1,000 rows, average
+price £35.07, £10.00–£59.99, 1,000 distinct UPCs). A row with more
+fields than the header is rejected with its line number rather
+than silently truncated; short rows are padded with `NULL`, and
+duplicate or blank headers are renamed (`name_2`, `column_2`)
+instead of being merged.
 
 The copies in `output/` are from a **full crawl of all 1,000 books**
 (no items dropped by validation). Headline numbers: prices run
